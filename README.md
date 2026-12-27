@@ -9,7 +9,7 @@ Actions → "Twitter Haber Ajansı" → Run workflow. No schedule.
 - `refresh_accounts`: fetch the following list again now, for example after following somebody new. Otherwise it is refreshed every 30 days.
 
 ## Priority accounts
-`priority_accounts.txt` lists the most important accounts, one per line, followed or not. For these everything is fetched: posts, replies to anybody, quotes and retweets, each with the text of the post it answers or quotes. A run continues where the previous one ended (up to 30 days back), so nothing is lost between two reports whatever `hours` is.
+`priority_accounts.txt` lists the most important accounts, one per line, followed or not. For these everything is fetched: posts, replies to anybody, quotes and retweets, each with the text of the post it answers or quotes. A run continues where the previous one ended (up to 30 days back), so nothing is lost between two reports whatever `hours` is. It also reads the 48 hours before that again and adds whatever was missed. `complete: false` means some items may still be missing; the next run reads that period again.
 
 ## Output
 - `data/accounts.json`: the following list.
@@ -19,8 +19,7 @@ Actions → "Twitter Haber Ajansı" → Run workflow. No schedule.
   - `accounts_without_posts`: followed accounts with nothing in the window.
   - `problems`: anything that makes the result incomplete. Empty when all went well.
 - `manual/Twitter Gündem Raporu YYYY-MM-DD.md`: the finished reports.
-
-- `data/priority_state.json`: until when each priority account has been fetched.
+- `data/priority_state.json`: until when each priority account has been fetched, and which recent posts were seen.
 
 ## What is included for the other accounts
 - Original posts, and an account's replies to itself, joined into one entry (`thread_parts`).
@@ -38,7 +37,7 @@ If no posts come back at all, the run fails and the previous `data/tweets.json` 
 
 ## Cost (Apify, measured in December 2026 on the free plan)
 - 24 hours of posts from 35 accounts: about $0.06 ($0.40 per 1,000 posts).
-- The priority accounts: well under $0.01 a day ($0.15 per 1,000 posts).
+- The three priority accounts: about $0.02 per run.
 - One refresh of the following list: about $0.19.
 
-The free plan gives $5 a month, shared with the YouTube pipeline. The posts come from `gentle_cloud~twitter-tweets-scraper`, replies and quoted posts from `scrape.badger~twitter-tweets-scraper`; `altimis~scweet` is the backup and allows 1,000 posts in total on the free plan.
+The free plan gives $5 a month, shared with the YouTube pipeline. The posts come from `gentle_cloud~twitter-tweets-scraper`, the priority accounts from `simoit~x-twitter-search-tweets-scrapper` (50 runs a month on the free plan, 2 per fetch) and the posts they answer from `panix~x-tweets-scraper`. `altimis~scweet` is the backup and allows 1,000 posts in total on the free plan.

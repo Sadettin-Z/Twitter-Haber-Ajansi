@@ -41,9 +41,10 @@ MAX_POSTS_PER_RUN = 1000  # cost ceiling per Apify run; reaching it is reported 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 ACCOUNTS_FILE = os.path.join(DATA_DIR, "accounts.json")
 TWEETS_FILE = os.path.join(DATA_DIR, "tweets.json")
-STATE_FILE = os.path.join(DATA_DIR, "priority_state.json")  # until when each priority account is complete
+STATE_FILE = os.path.join(DATA_DIR, "priority_state.json")  # what was already fetched of the priority accounts
 PRIORITY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "priority_accounts.txt")
 PRIORITY_MAX_DAYS = 30    # how far back a gap since the last run is filled
+OVERLAP = timedelta(hours=48)  # read again on every run: X's search now and then leaves posts out
 ISTANBUL_TZ = timezone(timedelta(hours=3))
 
 
@@ -172,7 +173,8 @@ def _post(post_id, user_handle, user_name, raw_text, entities, created, stats,
     media = [m.get("type") for m in (entities or {}).get("media") or []]
     return {"id": post_id, "handle": user_handle, "name": user_name, "text": text,
             "url": f"https://x.com/{user_handle}/status/{post_id}",
-            "created_at": parsedate_to_datetime(created).astimezone(timezone.utc),
+            "created_at": (datetime.fromisoformat(created) if created[:4].isdigit()
+                           else parsedate_to_datetime(created)).astimezone(timezone.utc),
             **{k: int(v or 0) for k, v in stats.items()},
             "reply_to_id": reply_to_id, "reply_to_handle": reply_to_handle, "quote_id": quote_id,
             "is_quote": bool(is_quote or quote_id), "is_retweet": text.startswith("RT @"),
@@ -207,13 +209,25 @@ def parse_altimis(r):
                  quote_id=get("quoted_status_id"), is_quote=r.get("is_quote"))
 
 
-def parse_badger(r):
-    return _post(r["id"], r["username"], r["user_name"], r["full_text"],
-                 {"urls": r.get("urls"), "media": r.get("media")}, r["created_at"],
-                 {"likes": r.get("favorite_count"), "retweets": r.get("retweet_count"),
-                  "replies": r.get("reply_count"), "views": r.get("view_count")},
-                 reply_to_id=r.get("in_reply_to_status_id"), reply_to_handle=r.get("in_reply_to_screen_name"),
-                 quote_id=r.get("quoted_status_id"), is_quote=r.get("is_quote_status"))
+def parse_simoit(r):
+    """Its numeric id fields are rounded; only the *_str ones are right."""
+    media = r.get("media") or {}
+    kinds = [kind for key, kind in (("photos", "photo"), ("videos", "video"), ("animated", "gif")) if media.get(key)]
+    quoted = r.get("quotedTweet")
+    post = _post(r["id_str"], r["user"]["username"], r["user"]["displayname"], r["rawContent"],
+                 {"urls": [{"url": u.get("tcourl"), "expanded_url": u.get("url")} for u in r.get("links") or []],
+                  "media": [{"type": k} for k in kinds]}, r["date"],
+                 {"likes": r.get("likeCount"), "retweets": r.get("retweetCount"),
+                  "replies": r.get("replyCount"), "views": r.get("viewCount")},
+                 reply_to_id=r.get("inReplyToTweetIdStr"), reply_to_handle=(r.get("inReplyToUser") or {}).get("username"),
+                 quote_id=quoted["id_str"] if quoted else None)
+    post["quoted"] = parse_simoit(quoted) if quoted else None
+    return post
+
+
+def parse_panix(r):
+    return {"id": r["tweetId"], "handle": r["author"]["username"], "text": html.unescape(r["text"]).strip(),
+            "url": r["url"], "links": [], "media": r.get("mediaTypes") or []}
 
 
 def altimis_input(handles, since, until):
@@ -329,70 +343,69 @@ def fetch_posts(accounts, since, until):
 # Priority accounts
 # ---------------------------------------------------------------------------
 
-BADGER = "scrape.badger~twitter-tweets-scraper"  # $0.15 per 1,000 posts, works on the free plan
+SIMOIT = "simoit~x-twitter-search-tweets-scrapper"  # $0.30 per 1,000 rows; free plan: 50 runs a month
+PANIX = "panix~x-tweets-scraper"                    # single posts by id, $0.25 per 1,000
 
 
-def badger(actor_input, attempts=3):
-    """(rows, complete). It ends as SUCCEEDED even when it stopped half-way because of a post it
-    could not read; only the message "Completed: ..." means that everything was returned."""
-    best = []
-    for attempt in range(attempts):
+def search_priority(handles, since, until):
+    """Every post, reply, quote and retweet: ({id: post}, handles that are certainly complete).
+
+    X's search now and then leaves some posts out without saying so. So two differently worded
+    searches are combined and compared with the profile pages, which show an account's posts but
+    not its replies to others. Whoever has a post there that the searches lack is searched once
+    more with another source, and so is everybody when one of the three came back empty."""
+    who, window = " OR ".join(f"from:{h}" for h in handles), time_window(since, until)
+    searches = [f"({who}) {window}", f"({who}) include:nativeretweets {window}"]
+    wanted = {h.lower(): h for h in handles}
+
+    def attempt(job):
+        actor, actor_input, parse = job
         try:
-            rows, message = start_actor(BADGER, actor_input)
-        except RuntimeError as e:
-            rows, message = [], str(e)
-        if message.startswith("Completed"):
-            return rows, True
-        log(f"⚠️ scrape.badger stopped after {len(rows)} rows: {' '.join(message.split())[:160]}")
-        best = max(best, rows, key=len)
-        if attempt + 1 < attempts:
-            time.sleep(5 * (attempt + 1))
-    return best, False
-
-
-def fetch_everything_of(handle, since, until):
-    """Every post, reply, quote and retweet of one account: ({id: post}, complete)."""
-    posts, complete = {}, False
-
-    def add(rows, parse):
-        for p in filter(None, map(parse, rows)):
-            if p["handle"].lower() == handle.lower() and since <= p["created_at"] <= until:
-                posts[p["id"]] = p
-
-    # The profile page: no replies to others, but it also has posts that X keeps out of its search.
-    actor, parse, build_input = POST_SOURCES[0]
-    try:
-        add(run_actor(actor, build_input([handle], since, until)), parse)
-    except Exception as e:
-        log(f"⚠️ {actor} [{handle}]: {type(e).__name__}: {e}")
-    rows, complete = badger({"mode": "Advanced Search", "query": f"from:{handle} {time_window(since, until)}",
-                             "query_type": "Latest", "max_results": MAX_POSTS_PER_RUN})
-    if not complete:
-        try:
-            backup, message = start_actor("altimis~scweet", altimis_input([handle], since, until))
-            complete = message.startswith("Done")
-            add(backup, parse_altimis)
+            rows, message = start_actor(actor, actor_input)
+            posts = [p for p in map(parse, rows) if p]
         except Exception as e:
-            log(f"⚠️ altimis [{handle}]: {type(e).__name__}: {e}")
-    add(rows, parse_badger)
-    return posts, complete and len(rows) < MAX_POSTS_PER_RUN
+            log(f"⚠️ {actor}: {type(e).__name__}: {' '.join(str(e).split())[:200]}")
+            return {}, False
+        posts = {p["id"]: p for p in posts if p["handle"].lower() in wanted and since <= p["created_at"] <= until}
+        log(f"⭐ {actor}: {len(posts)} posts")
+        return posts, len(rows) < MAX_POSTS_PER_RUN and not message.startswith("Limit")
+
+    actor, parse, build_input = POST_SOURCES[0]
+    with ThreadPoolExecutor(PARALLEL_RUNS) as pool:
+        (profile, profile_ok), *found = pool.map(attempt, [(actor, build_input(handles, since, until), parse)] + [
+            (SIMOIT, {"inputTargetType": "search", "rawQuery": q, "sort": "latest", "includeReplies": True,
+                      "includeRetweets": True, "maxItems": MAX_POSTS_PER_RUN}, parse_simoit) for q in searches])
+    searched = {**found[0][0], **found[1][0]}
+    confirmed = {h for h in handles if profile_ok and all(ok and posts for posts, ok in found)
+                 and not any(p["handle"].lower() == h.lower() and i not in searched for i, p in profile.items())}
+    posts = {**profile, **searched}
+    unsure = [h for h in handles if h not in confirmed]
+    if unsure:
+        log(f"⭐ checking again with the backup source: {', '.join(unsure)}")
+        try:
+            rows, message = start_actor("altimis~scweet", altimis_input(unsure, since, until))
+            backup = {p["id"]: p for p in map(parse_altimis, rows)
+                      if p["handle"].lower() in wanted and since <= p["created_at"] <= until}
+            log(f"⭐ altimis~scweet: {len(backup)} posts, {len(set(backup) - set(posts))} of them new. {message[:120]}")
+            posts = {**backup, **posts}
+            if message.startswith(("Done", "No tweets found")):
+                confirmed.update(unsure)
+        except Exception as e:
+            log(f"⚠️ altimis~scweet: {type(e).__name__}: {' '.join(str(e).split())[:200]}")
+    return posts, confirmed
 
 
 def look_up(ids):
-    """{id: {handle, text, url}} of single posts. Deleted and hidden posts are left out."""
-    found, pending = {}, sorted(ids)
-    for _ in range(6):
-        if not pending:
-            break
-        rows, complete = badger({"mode": "Get a Few Tweets", "tweets": ",".join(pending)}, attempts=2)
-        for r in rows:
-            if r.get("username"):
-                p = parse_badger(r)
-                found[p["id"]] = {k: p[k] for k in ("handle", "name", "text", "url", "links", "media")}
-        returned = {r["id"] for r in rows}
-        pending = [i for i in pending if i not in returned]
-        # It stops at a post it cannot read, the first one it did not return: skip that one.
-        pending = [] if complete else pending[1:]
+    """{id: post} of single posts. Deleted and hidden posts are left out."""
+    if not ids:
+        return {}
+    try:
+        rows, _ = start_actor(PANIX, {"tweetUrls": sorted(ids)})
+        found = {p["id"]: p for p in (parse_panix(r) for r in rows if r.get("type") == "tweet")}
+    except Exception as e:
+        log(f"⚠️ {PANIX}: {type(e).__name__}: {' '.join(str(e).split())[:200]}")
+        return None
+    log(f"⭐ {len(found)} of {len(ids)} answered or quoted posts found, the rest is deleted or hidden")
     return found
 
 
@@ -403,25 +416,42 @@ def fetch_priority(handles, window_since, until):
         with open(STATE_FILE, encoding="utf-8") as f:
             state = json.load(f)
     # Continue where the last run ended, so that nothing is lost between two reports.
-    since = {h: max(min(window_since, datetime.fromisoformat(state.get(h.lower(), window_since.isoformat()))),
-                    until - timedelta(days=PRIORITY_MAX_DAYS)) for h in handles}
-    with ThreadPoolExecutor(PARALLEL_RUNS) as pool:
-        results = dict(zip(handles, pool.map(lambda h: fetch_everything_of(h, since[h], until), handles)))
-    own = {i: p for posts, _ in results.values() for i, p in posts.items()}
-    context = look_up({i for p in own.values() for i in (p["reply_to_id"], p["quote_id"]) if i and i not in own})
-    resolve_short_links(list(own.values()) + list(context.values()))
+    since, read_from = {}, {}
+    for h in handles:
+        last = state.get(h.lower())
+        done = datetime.fromisoformat(last["until"]) if last else window_since
+        since[h] = max(min(window_since, done), until - timedelta(days=PRIORITY_MAX_DAYS))
+        read_from[h] = min(window_since, done - OVERLAP) if last else window_since
+        read_from[h] = max(read_from[h], until - timedelta(days=PRIORITY_MAX_DAYS))
+    found, confirmed = search_priority(handles, min(read_from.values()), until)
+    chosen = {}
+    for h in handles:
+        seen = set((state.get(h.lower()) or {}).get("seen", []))
+        mine = [p for p in found.values() if p["handle"].lower() == h.lower()]
+        # From the overlap only what the last run did not have.
+        chosen[h] = [p for p in mine if p["created_at"] >= since[h]
+                     or (p["created_at"] >= read_from[h] and h.lower() in state and p["id"] not in seen)]
+        recent = {p["id"] for p in mine if p["created_at"] >= until - OVERLAP - timedelta(days=1)}
+        state[h.lower()] = {"until": (until if h in confirmed else since[h]).isoformat(),
+                            "seen": sorted(recent | (seen if h not in confirmed else set()))}
+    own = {p["id"]: p for posts in chosen.values() for p in posts}
+    context = look_up({p["reply_to_id"] for p in own.values() if p["reply_to_id"] and p["reply_to_id"] not in found}
+                      | {p["quote_id"] for p in own.values()
+                         if p["quote_id"] and p["quote_id"] not in found and not p.get("quoted")})
+    problems = [] if context is not None else ["The posts that the priority accounts answer could not be fetched."]
+    context = {**(context or {}), **{p["quoted"]["id"]: p["quoted"] for p in own.values() if p.get("quoted")}, **found}
+    resolve_short_links(list(own.values()) + [context[i] for p in own.values()
+                                              for i in (p["reply_to_id"], p["quote_id"]) if i in context and i not in own])
 
     def about(post_id, handle=None):
-        source = own.get(post_id) or context.get(post_id)
-        if source:
-            return {k: source[k] for k in ("handle", "text", "url", "media")}
+        if post_id in context:
+            return {k: context[post_id][k] for k in ("handle", "text", "url", "media")}
         return {"handle": handle, "text": None, "url": f"https://x.com/{handle or 'i'}/status/{post_id}", "media": []}
 
-    accounts, problems = [], []
+    accounts = []
     for h in handles:
-        posts, complete = results[h]
         out = []
-        for p in sorted(posts.values(), key=lambda p: p["created_at"]):
+        for p in sorted(chosen[h], key=lambda p: p["created_at"]):
             p = dict(p)
             reply_id, reply_handle, quote_id = p.pop("reply_to_id"), p.pop("reply_to_handle"), p.pop("quote_id")
             is_quote, is_retweet = p.pop("is_quote"), p.pop("is_retweet")
@@ -429,13 +459,10 @@ def fetch_priority(handles, window_since, until):
             p["reply_to"] = about(reply_id, reply_handle) if reply_id else None
             p["quoted"] = about(quote_id) if quote_id else None
             out.append(p)
-        accounts.append({"handle": h, "since": since[h], "complete": complete, "posts": out})
-        kinds = Counter(p["kind"] for p in out)
-        log(f"⭐ {h}: {len(out)} since {since[h].astimezone(ISTANBUL_TZ):%d.%m %H:%M} {dict(kinds) or ''}")
-        if complete:
-            state[h.lower()] = until.isoformat()
-        else:
-            state[h.lower()] = since[h].isoformat()  # the next run covers this period again
+        accounts.append({"handle": h, "since": since[h], "complete": h in confirmed, "posts": out})
+        log(f"⭐ {h}: {len(out)} since {since[h].astimezone(ISTANBUL_TZ):%d.%m %H:%M} "
+            f"{dict(Counter(p['kind'] for p in out)) or ''}")
+        if h not in confirmed:  # the next run reads this period again
             problems.append(f"Some posts or replies of the priority account {h} may be missing.")
     write_json(STATE_FILE, state)
     return accounts, problems
