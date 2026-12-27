@@ -3,7 +3,7 @@
 Fetches the recent posts of every X (Twitter) account that `@SadettinZ_` follows. The posts are the raw material of a Turkish news report, written the same way as the YouTube report. This repo only fetches: no AI and no Discord.
 
 ## Run
-Actions → "Twitter Haber Ajansı" → Run workflow. No schedule.
+In the [Youtube-Haber-Ajansi](https://github.com/Sadettin-Z/Youtube-Haber-Ajansi) repo, where the Apify key is stored: Actions → "Twitter Fetch" → Run workflow. No schedule. It runs the code of this repo, continues from the `data/` saved here and puts the result in `twitter/fetched/` there. The result is copied to `data/` here when a report is made; until then a new run fetches the priority accounts from the same point again, so nothing is lost.
 - `hours`: how far back to look (24 = daily, 168 = weekly).
 - `accounts`: only these accounts, comma separated. Empty = everyone followed.
 - `refresh_accounts`: fetch the following list again now, for example after following somebody new. Otherwise it is refreshed every 30 days.
@@ -32,7 +32,7 @@ For all accounts:
 If no posts come back at all, the run fails and the previous `data/tweets.json` stays.
 
 ## Setup
-- Secret `APIFY_API_KEY` (Settings → Secrets and variables → Actions).
+- Secret `APIFY_API_KEY` in the Youtube-Haber-Ajansi repo. This repo's own workflow "Twitter Haber Ajansı" does the same fetch and saves straight to `data/`, but needs the secret here too.
 - Optional variable `X_HANDLE`: another account whose following list should be used.
 
 ## Cost (Apify, measured in December 2026 on the free plan)
