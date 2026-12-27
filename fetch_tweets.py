@@ -3,6 +3,9 @@
 Writes data/accounts.json (the following list) and data/tweets.json (the posts, the raw
 material of the report). No AI and no Discord: the report is written from data/tweets.json.
 
+The accounts in priority_accounts.txt are fetched in full: also their replies to others, quotes
+and retweets, with the post each one answers or quotes, and without gaps between two runs.
+
 Environment:
   APIFY_API_KEY     required
   X_HANDLE          whose following list is used (default SadettinZ_)
@@ -38,6 +41,9 @@ MAX_POSTS_PER_RUN = 1000  # cost ceiling per Apify run; reaching it is reported 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 ACCOUNTS_FILE = os.path.join(DATA_DIR, "accounts.json")
 TWEETS_FILE = os.path.join(DATA_DIR, "tweets.json")
+STATE_FILE = os.path.join(DATA_DIR, "priority_state.json")  # until when each priority account is complete
+PRIORITY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "priority_accounts.txt")
+PRIORITY_MAX_DAYS = 30    # how far back a gap since the last run is filled
 ISTANBUL_TZ = timezone(timedelta(hours=3))
 
 
@@ -57,11 +63,8 @@ def apify(method, path, **kwargs):
     return r.json()
 
 
-def run_actor(actor, actor_input, timeout_s=420):
-    """Run an actor and return its rows. Raises when it fails or returns nothing.
-
-    An actor that refuses the free plan still ends as SUCCEEDED with 0 rows and says so only
-    in its status message, so an empty result is never accepted silently."""
+def start_actor(actor, actor_input, timeout_s=420):
+    """Run an actor: (rows, its status message). Raises when the run fails."""
     run = apify("POST", f"acts/{actor}/runs", params={"timeout": timeout_s}, json=actor_input)["data"]
     deadline = time.time() + timeout_s + 60
     while run["status"] not in ("SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"):
@@ -69,11 +72,18 @@ def run_actor(actor, actor_input, timeout_s=420):
             raise RuntimeError(f"{actor}: run {run['id']} did not finish")
         time.sleep(4)
         run = apify("GET", f"actor-runs/{run['id']}")["data"]
+    message = run.get("statusMessage") or ""
     if run["status"] != "SUCCEEDED":
-        raise RuntimeError(f"{actor}: {run['status']} {run.get('statusMessage') or ''}")
-    rows = apify("GET", f"datasets/{run['defaultDatasetId']}/items", params={"clean": "true"})
+        raise RuntimeError(f"{actor}: {run['status']} {message}")
+    return apify("GET", f"datasets/{run['defaultDatasetId']}/items", params={"clean": "true"}), message
+
+
+def run_actor(actor, actor_input):
+    """The rows of an actor run. An actor that refuses the free plan still ends as SUCCEEDED with
+    0 rows and says so only in its status message, so an empty result is never accepted silently."""
+    rows, message = start_actor(actor, actor_input)
     if not rows:
-        raise RuntimeError(f"{actor}: 0 rows. {run.get('statusMessage') or ''}")
+        raise RuntimeError(f"{actor}: 0 rows. {message}")
     return rows
 
 
@@ -156,36 +166,63 @@ def _clean_text(text, entities):
     return re.sub(r"[ \t]+", " ", text).strip(), links
 
 
-def _post(post_id, parent, user_handle, user_name, raw_text, entities, created, stats, is_quote):
+def _post(post_id, user_handle, user_name, raw_text, entities, created, stats,
+          reply_to_id=None, reply_to_handle=None, quote_id=None, is_quote=False):
     text, links = _clean_text(raw_text, entities)
     media = [m.get("type") for m in (entities or {}).get("media") or []]
-    return {"id": post_id, "parent": parent if parent != post_id else None,
-            "handle": user_handle, "name": user_name, "text": text,
+    return {"id": post_id, "handle": user_handle, "name": user_name, "text": text,
             "url": f"https://x.com/{user_handle}/status/{post_id}",
             "created_at": parsedate_to_datetime(created).astimezone(timezone.utc),
             **{k: int(v or 0) for k, v in stats.items()},
-            "is_quote": bool(is_quote), "is_retweet": text.startswith("RT @"),
+            "reply_to_id": reply_to_id, "reply_to_handle": reply_to_handle, "quote_id": quote_id,
+            "is_quote": bool(is_quote or quote_id), "is_retweet": text.startswith("RT @"),
             "links": links, "media": sorted({m for m in media if m})}
 
 
+def _to_others(post):
+    return bool(post["reply_to_handle"]) and post["reply_to_handle"].lower() != post["handle"].lower()
+
+
 def parse_gentle_cloud(r):
-    core = r["user"]["core"]
-    return _post(r["id_str"], r.get("conversation_id_str"), core["screen_name"], core["name"],
-                 r["full_text"], r.get("entities"), r["created_at"],
+    if r["id_str"] == "-1":
+        return None  # the "simulation data" it sends when the accounts have no posts in the window
+    core, root = r["user"]["core"], r.get("conversation_id_str")
+    # It leaves out replies to others, so a conversation that began earlier is the account's own thread.
+    thread = root and root != r["id_str"]
+    return _post(r["id_str"], core["screen_name"], core["name"], r["full_text"], r.get("entities"), r["created_at"],
                  {"likes": r.get("favorite_count"), "retweets": r.get("retweet_count"),
-                  "replies": r.get("reply_count"), "views": r.get("views_count")}, r.get("is_quote_status"))
+                  "replies": r.get("reply_count"), "views": r.get("views_count")},
+                 reply_to_id=root if thread else None, reply_to_handle=core["screen_name"] if thread else None,
+                 is_quote=r.get("is_quote_status"))
 
 
 def parse_altimis(r):
     t = r.get("tweet") or {}
-    replied_to = r.get("in_reply_to_screen_name") or t.get("in_reply_to_screen_name")
-    if replied_to and replied_to.lower() != r["handle"].lower():
-        return None  # a reply to somebody else
-    return _post(r["id"].removeprefix("tweet-"), r.get("in_reply_to_status_id") or t.get("in_reply_to_status_id"),
-                 r["handle"], r["user"]["name"], r["text"],
+    get = lambda key: r.get(key) or t.get(key)
+    return _post(r["id"].removeprefix("tweet-"), r["handle"], r["user"]["name"], r["text"],
                  {"urls": (t.get("entities") or {}).get("urls"), "media": t.get("media")}, r["created_at"],
                  {"likes": r.get("favorite_count"), "retweets": r.get("retweet_count"),
-                  "replies": r.get("reply_count"), "views": r.get("view_count")}, r.get("is_quote"))
+                  "replies": r.get("reply_count"), "views": r.get("view_count")},
+                 reply_to_id=get("in_reply_to_status_id"), reply_to_handle=get("in_reply_to_screen_name"),
+                 quote_id=get("quoted_status_id"), is_quote=r.get("is_quote"))
+
+
+def parse_badger(r):
+    return _post(r["id"], r["username"], r["user_name"], r["full_text"],
+                 {"urls": r.get("urls"), "media": r.get("media")}, r["created_at"],
+                 {"likes": r.get("favorite_count"), "retweets": r.get("retweet_count"),
+                  "replies": r.get("reply_count"), "views": r.get("view_count")},
+                 reply_to_id=r.get("in_reply_to_status_id"), reply_to_handle=r.get("in_reply_to_screen_name"),
+                 quote_id=r.get("quoted_status_id"), is_quote=r.get("is_quote_status"))
+
+
+def altimis_input(handles, since, until):
+    return {"scrape": "tweets", "search_sort": "Latest", "max_items": MAX_POSTS_PER_RUN,
+            "search_terms": [f"from:{h} {time_window(since, until)}" for h in handles]}
+
+
+def time_window(since, until):
+    return f"since:{since:%Y-%m-%d_%H:%M:%S}_UTC until:{until:%Y-%m-%d_%H:%M:%S}_UTC"
 
 
 # Tried in this order for each group of accounts; the next one is used only when one fails.
@@ -195,10 +232,7 @@ POST_SOURCES = [
     ("gentle_cloud~twitter-tweets-scraper", parse_gentle_cloud, lambda handles, since, until: {
         "start_urls": [{"url": f"https://x.com/{h}"} for h in handles],
         "since_date": f"{since:%Y-%m-%d}", "result_count": str(MAX_POSTS_PER_RUN)}),
-    ("altimis~scweet", parse_altimis, lambda handles, since, until: {
-        "scrape": "tweets", "search_sort": "Latest", "max_items": MAX_POSTS_PER_RUN,
-        "search_terms": [f"from:{h} since:{since:%Y-%m-%d_%H:%M:%S}_UTC until:{until:%Y-%m-%d_%H:%M:%S}_UTC"
-                         for h in handles]}),
+    ("altimis~scweet", parse_altimis, altimis_input),
 ]
 
 
@@ -213,7 +247,7 @@ def fetch_group(handles, since, until):
             errors.append(f"{type(e).__name__}: {e}")
             log(f"❌ {actor} [{handles[0]}…]: {type(e).__name__}: {e}")
             continue
-        log(f"🐦 {actor} [{', '.join(handles)}]: {len(rows)} rows")
+        log(f"🐦 {actor} [{', '.join(handles)}]: {len(posts)} posts")
         problems = []
         if len(rows) >= MAX_POSTS_PER_RUN:
             problems.append(f"Limit of {MAX_POSTS_PER_RUN} posts reached, some are missing: {', '.join(handles)}")
@@ -228,9 +262,9 @@ def merge_threads(posts):
 
     def root(p):
         seen = set()
-        while p["parent"] in by_id and by_id[p["parent"]]["handle"] == p["handle"] and p["id"] not in seen:
+        while p["reply_to_id"] in by_id and p["id"] not in seen:
             seen.add(p["id"])
-            p = by_id[p["parent"]]
+            p = by_id[p["reply_to_id"]]
         return p["id"]
 
     threads = {}
@@ -244,7 +278,8 @@ def merge_threads(posts):
         head["links"] = list(dict.fromkeys(link for p in parts for link in p["links"]))
         head["media"] = sorted({m for p in parts for m in p["media"]})
         head["is_quote"] = any(p["is_quote"] for p in parts)
-        parent = head.pop("parent")
+        parent = head.pop("reply_to_id")
+        del head["reply_to_handle"], head["quote_id"]
         # A later part of a thread that began before the window.
         head["continues"] = f"https://x.com/{head['handle']}/status/{parent}" if parent else None
         out.append(head)
@@ -266,8 +301,10 @@ def resolve_short_links(posts):
     for p in posts:
         for u in re.findall(r"https://t\.co/\w+", p["text"]):
             if u in targets:
-                p["text"] = p["text"].replace(u, targets[u])
-                p["links"].append(targets[u])
+                attached = re.search(r"/status/\d+/(photo|video)/\d", targets[u])
+                p["text"] = p["text"].replace(u, "" if attached else targets[u]).strip()
+                if not attached:
+                    p["links"].append(targets[u])
     if short:
         log(f"🔗 {len(targets)} of {len(short)} short links resolved")
 
@@ -280,11 +317,136 @@ def fetch_posts(accounts, since, until):
     problems = [p for _, ps in results for p in ps]
     wanted = {h.lower() for h in handles}
     unique = {p["id"]: p for posts, _ in results for p in posts
-              if p["handle"].lower() in wanted and since <= p["created_at"] <= until}
+              if p["handle"].lower() in wanted and since <= p["created_at"] <= until
+              and not p["is_retweet"] and not _to_others(p)}
     posts = [p for p in merge_threads(list(unique.values())) if p["text"]]
     resolve_short_links(posts)
     posts.sort(key=lambda p: (p["handle"].lower(), p["created_at"]))
     return posts, problems
+
+
+# ---------------------------------------------------------------------------
+# Priority accounts
+# ---------------------------------------------------------------------------
+
+BADGER = "scrape.badger~twitter-tweets-scraper"  # $0.15 per 1,000 posts, works on the free plan
+
+
+def badger(actor_input, attempts=3):
+    """(rows, complete). It ends as SUCCEEDED even when it stopped half-way because of a post it
+    could not read; only the message "Completed: ..." means that everything was returned."""
+    best = []
+    for attempt in range(attempts):
+        try:
+            rows, message = start_actor(BADGER, actor_input)
+        except RuntimeError as e:
+            rows, message = [], str(e)
+        if message.startswith("Completed"):
+            return rows, True
+        log(f"⚠️ scrape.badger stopped after {len(rows)} rows: {' '.join(message.split())[:160]}")
+        best = max(best, rows, key=len)
+        if attempt + 1 < attempts:
+            time.sleep(5 * (attempt + 1))
+    return best, False
+
+
+def fetch_everything_of(handle, since, until):
+    """Every post, reply, quote and retweet of one account: ({id: post}, complete)."""
+    posts, complete = {}, False
+
+    def add(rows, parse):
+        for p in filter(None, map(parse, rows)):
+            if p["handle"].lower() == handle.lower() and since <= p["created_at"] <= until:
+                posts[p["id"]] = p
+
+    # The profile page: no replies to others, but it also has posts that X keeps out of its search.
+    actor, parse, build_input = POST_SOURCES[0]
+    try:
+        add(run_actor(actor, build_input([handle], since, until)), parse)
+    except Exception as e:
+        log(f"⚠️ {actor} [{handle}]: {type(e).__name__}: {e}")
+    rows, complete = badger({"mode": "Advanced Search", "query": f"from:{handle} {time_window(since, until)}",
+                             "query_type": "Latest", "max_results": MAX_POSTS_PER_RUN})
+    if not complete:
+        try:
+            backup, message = start_actor("altimis~scweet", altimis_input([handle], since, until))
+            complete = message.startswith("Done")
+            add(backup, parse_altimis)
+        except Exception as e:
+            log(f"⚠️ altimis [{handle}]: {type(e).__name__}: {e}")
+    add(rows, parse_badger)
+    return posts, complete and len(rows) < MAX_POSTS_PER_RUN
+
+
+def look_up(ids):
+    """{id: {handle, text, url}} of single posts. Deleted and hidden posts are left out."""
+    found, pending = {}, sorted(ids)
+    for _ in range(6):
+        if not pending:
+            break
+        rows, complete = badger({"mode": "Get a Few Tweets", "tweets": ",".join(pending)}, attempts=2)
+        for r in rows:
+            if r.get("username"):
+                p = parse_badger(r)
+                found[p["id"]] = {k: p[k] for k in ("handle", "name", "text", "url", "links", "media")}
+        returned = {r["id"] for r in rows}
+        pending = [i for i in pending if i not in returned]
+        # It stops at a post it cannot read, the first one it did not return: skip that one.
+        pending = [] if complete else pending[1:]
+    return found
+
+
+def fetch_priority(handles, window_since, until):
+    """[{handle, since, complete, posts}] for the priority accounts, and the problems."""
+    state = {}
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, encoding="utf-8") as f:
+            state = json.load(f)
+    # Continue where the last run ended, so that nothing is lost between two reports.
+    since = {h: max(min(window_since, datetime.fromisoformat(state.get(h.lower(), window_since.isoformat()))),
+                    until - timedelta(days=PRIORITY_MAX_DAYS)) for h in handles}
+    with ThreadPoolExecutor(PARALLEL_RUNS) as pool:
+        results = dict(zip(handles, pool.map(lambda h: fetch_everything_of(h, since[h], until), handles)))
+    own = {i: p for posts, _ in results.values() for i, p in posts.items()}
+    context = look_up({i for p in own.values() for i in (p["reply_to_id"], p["quote_id"]) if i and i not in own})
+    resolve_short_links(list(own.values()) + list(context.values()))
+
+    def about(post_id, handle=None):
+        source = own.get(post_id) or context.get(post_id)
+        if source:
+            return {k: source[k] for k in ("handle", "text", "url", "media")}
+        return {"handle": handle, "text": None, "url": f"https://x.com/{handle or 'i'}/status/{post_id}", "media": []}
+
+    accounts, problems = [], []
+    for h in handles:
+        posts, complete = results[h]
+        out = []
+        for p in sorted(posts.values(), key=lambda p: p["created_at"]):
+            p = dict(p)
+            reply_id, reply_handle, quote_id = p.pop("reply_to_id"), p.pop("reply_to_handle"), p.pop("quote_id")
+            is_quote, is_retweet = p.pop("is_quote"), p.pop("is_retweet")
+            p["kind"] = "retweet" if is_retweet else "reply" if reply_id else "quote" if is_quote else "post"
+            p["reply_to"] = about(reply_id, reply_handle) if reply_id else None
+            p["quoted"] = about(quote_id) if quote_id else None
+            out.append(p)
+        accounts.append({"handle": h, "since": since[h], "complete": complete, "posts": out})
+        kinds = Counter(p["kind"] for p in out)
+        log(f"⭐ {h}: {len(out)} since {since[h].astimezone(ISTANBUL_TZ):%d.%m %H:%M} {dict(kinds) or ''}")
+        if complete:
+            state[h.lower()] = until.isoformat()
+        else:
+            state[h.lower()] = since[h].isoformat()  # the next run covers this period again
+            problems.append(f"Some posts or replies of the priority account {h} may be missing.")
+    write_json(STATE_FILE, state)
+    return accounts, problems
+
+
+def read_priority_handles():
+    if not os.path.exists(PRIORITY_FILE):
+        return []
+    with open(PRIORITY_FILE, encoding="utf-8") as f:
+        lines = (line.split("#", 1)[0].strip().lstrip("@") for line in f)
+        return list(dict.fromkeys(line for line in lines if line))
 
 
 # ---------------------------------------------------------------------------
@@ -303,21 +465,27 @@ def main():
     until = datetime.now(timezone.utc)
     since = until - timedelta(hours=WINDOW_HOURS)
     accounts, problems = get_accounts(until)
+    priority = read_priority_handles()
     if ACCOUNT_FILTER:
         accounts = [a for a in accounts if a["handle"].lower() in ACCOUNT_FILTER]
-        if not accounts:
-            sys.exit(f"None of these accounts is in the following list: {', '.join(sorted(ACCOUNT_FILTER))}")
-    posts, post_problems = fetch_posts(accounts, since, until)
-    problems += post_problems
-    if not posts:
+        priority = [h for h in priority if h.lower() in ACCOUNT_FILTER]
+        if not accounts and not priority:
+            sys.exit(f"None of these accounts is followed or a priority account: {', '.join(sorted(ACCOUNT_FILTER))}")
+    names = {h.lower() for h in priority}
+    accounts = [a for a in accounts if a["handle"].lower() not in names]
+    priority_posts, priority_problems = fetch_priority(priority, since, until) if priority else ([], [])
+    posts, post_problems = fetch_posts(accounts, since, until) if accounts else ([], [])
+    problems += priority_problems + post_problems
+    if not posts and not any(a["posts"] for a in priority_posts) and not ACCOUNT_FILTER:
         # Keep the previous tweets.json and turn the run red instead of saving an empty result.
         sys.exit("No posts fetched. " + " || ".join(problems))
     counts = Counter(p["handle"].lower() for p in posts)
     silent = [a["handle"] for a in accounts if not counts[a["handle"].lower()]]
     write_json(TWEETS_FILE, {
         "date": f"{until.astimezone(ISTANBUL_TZ):%d.%m.%Y}", "since": since, "until": until,
-        "accounts": len(accounts), "accounts_without_posts": silent, "problems": problems, "tweets": posts})
-    log(f"📝 {len(posts)} posts of {len(counts)} accounts ({sum(len(p['text']) for p in posts):,} characters)")
+        "problems": problems, "priority": priority_posts,
+        "accounts": len(accounts), "accounts_without_posts": silent, "tweets": posts})
+    log(f"📝 {len(posts)} posts of {len(counts)} other accounts ({sum(len(p['text']) for p in posts):,} characters)")
     log(f"💤 no posts: {', '.join(silent) or '-'}")
     for p in problems:
         log(f"⚠️ {p}")

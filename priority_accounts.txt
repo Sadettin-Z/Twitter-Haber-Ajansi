@@ -1,0 +1,5 @@
+# The most important accounts, one per line. Every post, reply, quote and retweet of theirs is
+# fetched, together with the post it answers or quotes, whether or not they are followed.
+sjw_erlik
+AdaletBakanim
+cucesiqen
