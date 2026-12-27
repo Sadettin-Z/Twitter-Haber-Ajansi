@@ -9,7 +9,7 @@ Actions → "Twitter Haber Ajansı" → Run workflow. No schedule.
 - `refresh_accounts`: fetch the following list again now, for example after following somebody new. Otherwise it is refreshed every 30 days.
 
 ## Priority accounts
-`priority_accounts.txt` lists the most important accounts, one per line, followed or not. For these everything is fetched: posts, replies to anybody, quotes and retweets, each with the text of the post it answers or quotes. A run continues where the previous one ended (up to 30 days back), so nothing is lost between two reports whatever `hours` is. It also reads the 24 hours before that again and adds whatever was missed. `complete: false` means some items may still be missing; the next run reads that period again.
+`priority_accounts.txt` lists the most important accounts, one per line, followed or not. For these everything is fetched: posts, replies to anybody, quotes and retweets, each with the text of the post it answers or quotes. A run continues where the previous one ended (up to 30 days back), so nothing is lost between two reports whatever `hours` is. It also reads the 24 hours before that again and adds whatever was missed. `complete: false` means some items may still be missing; the next run reads that period again. A private account cannot be read; `problems` then says so.
 
 ## Output
 - `data/accounts.json`: the following list.

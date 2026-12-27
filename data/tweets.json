@@ -2,12 +2,14 @@
  "date": "27.12.2026",
  "since": "2026-12-26T22:03:32+03:00",
  "until": "2026-12-27T22:03:32+03:00",
- "problems": [],
+ "problems": [
+  "The priority account TaKendisiyimBen could not be read: it is private, only followers it has approved can see its posts."
+ ],
  "priority": [
   {
-   "handle": "sjw_erlik",
+   "handle": "TaKendisiyimBen",
    "since": "2026-12-22T22:03:32+03:00",
-   "complete": true,
+   "complete": false,
    "posts": []
   },
   {
@@ -1384,7 +1386,7 @@
    ]
   }
  ],
- "accounts": 33,
+ "accounts": 32,
  "accounts_without_posts": [
   "AlperCaglar",
   "DAcemogluMIT",
@@ -1402,7 +1404,6 @@
   "OguzhanUgur",
   "purplebixi",
   "SelvaDemiralp",
-  "TaKendisiyimBen",
   "yungdadas"
  ],
  "tweets": [

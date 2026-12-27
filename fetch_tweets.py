@@ -465,6 +465,21 @@ def look_up(ids):
     return found
 
 
+def unreadable(handles):
+    """{lowercase handle: reason} of the accounts whose posts cannot be read: private, suspended or
+    gone. The searches just return nothing for those, as if the account had been quiet."""
+    if not handles:
+        return {}
+    try:
+        rows, _ = start_actor(PANIX, {"usernames": handles, "maxTweetsPerAccount": 1})
+    except Exception as e:
+        log(f"⚠️ {PANIX}: {type(e).__name__}: {' '.join(str(e).split())[:200]}")
+        return {h.lower(): "it returned no posts and could not be checked." for h in handles}
+    return {r["account"].lower(): "it is private, only followers it has approved can see its posts."
+            if r.get("errorCode") == "protected" else str(r.get("error") or r.get("errorCode"))
+            for r in rows if r.get("type") == "error" and r.get("account")}
+
+
 def fetch_priority(handles, window_since, until):
     """[{handle, since, complete, posts}] for the priority accounts, and the problems."""
     state = {}
@@ -480,6 +495,8 @@ def fetch_priority(handles, window_since, until):
         read_from[h] = min(window_since, done - OVERLAP) if last else window_since
         read_from[h] = max(read_from[h], until - timedelta(days=PRIORITY_MAX_DAYS))
     found, confirmed = search_priority(handles, min(read_from.values()), until)
+    closed = unreadable([h for h in handles if not any(p["handle"].lower() == h.lower() for p in found.values())])
+    confirmed = {h for h in confirmed if h.lower() not in closed}
     chosen = {}
     for h in handles:
         seen = set((state.get(h.lower()) or {}).get("seen", []))
@@ -523,7 +540,8 @@ def fetch_priority(handles, window_since, until):
         log(f"⭐ {h}: {len(out)} since {since[h].astimezone(ISTANBUL_TZ):%d.%m %H:%M} "
             f"{dict(Counter(p['kind'] for p in out)) or ''}")
         if h not in confirmed:  # the next run reads this period again
-            problems.append(f"Some posts or replies of the priority account {h} may be missing.")
+            problems.append(f"The priority account {h} could not be read: {closed[h.lower()]}" if h.lower() in closed
+                            else f"Some posts or replies of the priority account {h} may be missing.")
     write_json(STATE_FILE, state)
     return accounts, problems
 
