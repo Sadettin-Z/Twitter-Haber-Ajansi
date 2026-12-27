@@ -363,11 +363,12 @@ PANIX = "panix~x-tweets-scraper"  # single posts by id, $0.25 per 1,000
 def daily_searches(handles, since, until, extra=""):
     """One search per day: X leaves posts out of long result lists."""
     who, searches = " OR ".join(f"from:{h}" for h in handles), []
+    who = f"({who})" if len(handles) > 1 else who
     while until > since:
         start = until - timedelta(days=1)
         if start - since < timedelta(hours=1):
             start = since  # no extra search for the last minutes
-        searches.append(f"({who}) {extra}{time_window(start, until)}")
+        searches.append(f"{who} {extra}{time_window(start, until)}")
         until = start
     return searches
 
@@ -390,7 +391,8 @@ def search_altimis(handles, since, until):
     """Free-plan trial of 1,000 posts in total."""
     rows, message = start_actor("altimis~scweet", {
         "scrape": "tweets", "search_sort": "Latest", "max_items": MAX_POSTS_PER_RUN,
-        "search_terms": daily_searches(handles, since, until, "include:nativeretweets ")})
+        # One account per search: a group with a private account in it came back without the retweets.
+        "search_terms": [t for h in handles for t in daily_searches([h], since, until, "include:nativeretweets ")]})
     return rows, message, message.startswith(("Done", "No tweets found")), parse_altimis
 
 
