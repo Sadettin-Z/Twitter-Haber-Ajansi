@@ -9,7 +9,7 @@ Actions → "Twitter Haber Ajansı" → Run workflow. No schedule.
 - `refresh_accounts`: fetch the following list again now, for example after following somebody new. Otherwise it is refreshed every 30 days.
 
 ## Priority accounts
-`priority_accounts.txt` lists the most important accounts, one per line, followed or not. For these everything is fetched: posts, replies to anybody, quotes and retweets, each with the text of the post it answers or quotes. A run continues where the previous one ended (up to 30 days back), so nothing is lost between two reports whatever `hours` is. It also reads the 48 hours before that again and adds whatever was missed. `complete: false` means some items may still be missing; the next run reads that period again.
+`priority_accounts.txt` lists the most important accounts, one per line, followed or not. For these everything is fetched: posts, replies to anybody, quotes and retweets, each with the text of the post it answers or quotes. A run continues where the previous one ended (up to 30 days back), so nothing is lost between two reports whatever `hours` is. It also reads the 24 hours before that again and adds whatever was missed. `complete: false` means some items may still be missing; the next run reads that period again.
 
 ## Output
 - `data/accounts.json`: the following list.
@@ -40,4 +40,4 @@ If no posts come back at all, the run fails and the previous `data/tweets.json` 
 - The three priority accounts: about $0.02 per run.
 - One refresh of the following list: about $0.19.
 
-The free plan gives $5 a month, shared with the YouTube pipeline. The posts come from `gentle_cloud~twitter-tweets-scraper`, the priority accounts from `simoit~x-twitter-search-tweets-scrapper` (50 runs a month on the free plan, 2 per fetch) and the posts they answer from `panix~x-tweets-scraper`. `altimis~scweet` is the backup and allows 1,000 posts in total on the free plan.
+The free plan gives $5 a month, shared with the YouTube pipeline. The posts come from `gentle_cloud~twitter-tweets-scraper`, the priority accounts from `simoit~x-twitter-search-tweets-scrapper` (50 runs a month on the free plan, and sometimes refused there at busy times) and the posts they answer from `panix~x-tweets-scraper`. Backups: `altimis~scweet` (1,000 posts in total on the free plan) and, for the priority accounts, `scrape.badger~twitter-tweets-scraper`.
