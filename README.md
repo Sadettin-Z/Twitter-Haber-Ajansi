@@ -1,6 +1,6 @@
 # Twitter Haber Ajansı
 
-Fetches the recent posts of every X (Twitter) account that `@SadettinZ_` follows. The posts are the raw material of a Turkish news report, written the same way as the YouTube report. This repo only fetches: no AI and no Discord.
+Fetches the recent posts of every X (Twitter) account that `@SadettinZ_` follows. The report is made from them: irrelevant posts are left out, posts about the same news are put together, and the text of every post stays exactly as it was written, no summaries. Everything of the priority accounts is kept. This repo only fetches: no AI and no Discord.
 
 ## Run
 In the [Youtube-Haber-Ajansi](https://github.com/Sadettin-Z/Youtube-Haber-Ajansi) repo, where the Apify key is stored: Actions → "Twitter Fetch" → Run workflow. No schedule. It runs the code of this repo and puts the result in `twitter/fetched/` there. The result is copied to `data/` here when a report is made.
