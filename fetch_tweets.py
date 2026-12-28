@@ -4,7 +4,7 @@ Writes data/accounts.json (the following list) and data/tweets.json (the posts, 
 material of the report). No AI and no Discord: the report is written from data/tweets.json.
 
 The accounts in priority_accounts.txt are fetched in full: also their replies to others, quotes
-and retweets, with the post each one answers or quotes, and without gaps between two runs.
+and retweets, with the post each one answers or quotes.
 
 Environment:
   APIFY_API_KEY     required
@@ -41,10 +41,7 @@ MAX_POSTS_PER_RUN = 1000  # cost ceiling per Apify run; reaching it is reported 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 ACCOUNTS_FILE = os.path.join(DATA_DIR, "accounts.json")
 TWEETS_FILE = os.path.join(DATA_DIR, "tweets.json")
-STATE_FILE = os.path.join(DATA_DIR, "priority_state.json")  # what was already fetched of the priority accounts
 PRIORITY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "priority_accounts.txt")
-PRIORITY_MAX_DAYS = 30    # how far back a gap since the last run is filled
-OVERLAP = timedelta(hours=24)  # read again on every run: X's search now and then leaves posts out
 ISTANBUL_TZ = timezone(timedelta(hours=3))
 
 
@@ -482,33 +479,12 @@ def unreadable(handles):
             for r in rows if r.get("type") == "error" and r.get("account")}
 
 
-def fetch_priority(handles, window_since, until):
-    """[{handle, since, complete, posts}] for the priority accounts, and the problems."""
-    state = {}
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, encoding="utf-8") as f:
-            state = json.load(f)
-    # Continue where the last run ended, so that nothing is lost between two reports.
-    since, read_from = {}, {}
-    for h in handles:
-        last = state.get(h.lower())
-        done = datetime.fromisoformat(last["until"]) if last else window_since
-        since[h] = max(min(window_since, done), until - timedelta(days=PRIORITY_MAX_DAYS))
-        read_from[h] = min(window_since, done - OVERLAP) if last else window_since
-        read_from[h] = max(read_from[h], until - timedelta(days=PRIORITY_MAX_DAYS))
-    found, confirmed = search_priority(handles, min(read_from.values()), until)
-    closed = unreadable([h for h in handles if not any(p["handle"].lower() == h.lower() for p in found.values())])
+def fetch_priority(handles, since, until):
+    """[{handle, complete, posts}] for the priority accounts, and the problems."""
+    found, confirmed = search_priority(handles, since, until)
+    chosen = {h: [p for p in found.values() if p["handle"].lower() == h.lower()] for h in handles}
+    closed = unreadable([h for h in handles if not chosen[h]])
     confirmed = {h for h in confirmed if h.lower() not in closed}
-    chosen = {}
-    for h in handles:
-        seen = set((state.get(h.lower()) or {}).get("seen", []))
-        mine = [p for p in found.values() if p["handle"].lower() == h.lower()]
-        # From the overlap only what the last run did not have.
-        chosen[h] = [p for p in mine if p["created_at"] >= since[h]
-                     or (p["created_at"] >= read_from[h] and h.lower() in state and p["id"] not in seen)]
-        recent = {p["id"] for p in mine if p["created_at"] >= until - OVERLAP - timedelta(days=1)}
-        state[h.lower()] = {"until": (until if h in confirmed else since[h]).isoformat(),
-                            "seen": sorted(recent | (seen if h not in confirmed else set()))}
     own = {p["id"]: p for posts in chosen.values() for p in posts}
     context = look_up({p["reply_to_id"] for p in own.values() if p["reply_to_id"] and p["reply_to_id"] not in found}
                       | {p["quote_id"] for p in own.values()
@@ -538,13 +514,11 @@ def fetch_priority(handles, window_since, until):
             p["reply_to"] = about(reply_id, reply_handle) if reply_id else None
             p["quoted"] = about(quote_id) if quote_id else None
             out.append(p)
-        accounts.append({"handle": h, "since": since[h], "complete": h in confirmed, "posts": out})
-        log(f"⭐ {h}: {len(out)} since {since[h].astimezone(ISTANBUL_TZ):%d.%m %H:%M} "
-            f"{dict(Counter(p['kind'] for p in out)) or ''}")
-        if h not in confirmed:  # the next run reads this period again
+        accounts.append({"handle": h, "complete": h in confirmed, "posts": out})
+        log(f"⭐ {h}: {len(out)} {dict(Counter(p['kind'] for p in out)) or ''}")
+        if h not in confirmed:
             problems.append(f"The priority account {h} could not be read: {closed[h.lower()]}" if h.lower() in closed
                             else f"Some posts or replies of the priority account {h} may be missing.")
-    write_json(STATE_FILE, state)
     return accounts, problems
 
 
