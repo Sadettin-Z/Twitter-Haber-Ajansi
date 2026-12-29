@@ -120,9 +120,9 @@ Muradiye'deki depremlerin bilançosu açıklandı, dört ilçe hakkında "afet b
 
 ---
 
-### 8. Esenyurt'ta kentsel dönüşüm için yıkılan 16 katlı bina, E-5'e doğru akan trafiğin olduğu yola devrildi; Haskoloğlu "Bunlar kaza değil" dedi
+### 8. Esenyurt'ta kentsel dönüşüm için yıkılan bina, çalışma sırasında E-5'e doğru akan trafiğin olduğu yola devrildi; Haskoloğlu "Bunlar kaza değil" dedi
 
-Esenyurt'ta kentsel dönüşüm kapsamında yıkımı süren 16 katlı bina yola devrildi. İbrahim Haskoloğlu, önlemlerin göstermelik olduğunu, herkesin kendi kafasından kural uydurduğunu ve normal bir ülkede bunun yaşanmayacağını yazdı.
+Esenyurt'ta kentsel dönüşüm kapsamında yıkımı süren bina yola devrildi. İbrahim Haskoloğlu, önlemlerin göstermelik olduğunu, herkesin kendi kafasından kural uydurduğunu ve normal bir ülkede bunun yaşanmayacağını yazdı.
 
 **Kaynaklar:**
 - [@haskologlu — Türkiye'de şansa yaşadığımızın bir göstergesi daha: Esenyurt'ta kentsel dönüşüm kapsamında …](https://x.com/haskologlu/status/2137525660247601586)
